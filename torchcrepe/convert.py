@@ -55,3 +55,25 @@ def dither(cents):
                                    scale=2 * torchcrepe.CENTS_PER_BIN,
                                    size=cents.size())
     return cents + cents.new_tensor(noise)
+
+
+def bins_to_frequency_diff(bins):
+    """
+    Differentiable conversion from pitch bins to frequency in Hz.
+
+    This version skips dithering to maintain gradient flow, reusing the
+    existing cents_to_frequency() function which is already differentiable.
+
+    Arguments:
+        bins (torch.tensor)
+            Pitch bins (can be fractional for soft argmax)
+
+    Returns:
+        frequency (torch.tensor)
+            Frequency in Hz (differentiable)
+    """
+    # Convert bins to cents (reusing formula from bins_to_cents, minus dither)
+    cents = torchcrepe.CENTS_PER_BIN * bins + 1997.3794084376191
+
+    # Convert cents to frequency (reusing existing differentiable function)
+    return cents_to_frequency(cents)

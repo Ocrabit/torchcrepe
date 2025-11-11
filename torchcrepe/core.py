@@ -57,7 +57,8 @@ def predict(audio,
             return_periodicity=False,
             batch_size=None,
             device='cpu',
-            pad=True):
+            pad=True,
+            differentiable=False):
     """Performs pitch estimation
 
     Arguments
@@ -75,6 +76,7 @@ def predict(audio,
             The model capacity. One of 'full' or 'tiny'.
         decoder (function)
             The decoder to use. See decode.py for decoders.
+            Use torchcrepe.decode.soft_argmax for differentiable decoding.
         return_harmonicity (bool) [DEPRECATED]
             Whether to also return the network confidence
         return_periodicity (bool)
@@ -85,6 +87,10 @@ def predict(audio,
             The device used to run inference
         pad (bool)
             Whether to zero-pad the audio
+        differentiable (bool)
+            If True, maintains gradients throughout the pipeline.
+            Requires decoder to be differentiable (e.g., soft_argmax).
+            Also enables differentiable resampling if needed.
 
     Returns
         pitch (torch.tensor [shape=(1, 1 + int(time // hop_length))])
@@ -104,16 +110,16 @@ def predict(audio,
 
     results = []
 
-    # Postprocessing breaks gradients, so just don't compute them
-    with torch.no_grad():
-
+    # Only disable gradients if not in differentiable mode
+    def process():
         # Preprocess audio
         generator = preprocess(audio,
                                sample_rate,
                                hop_length,
                                batch_size,
                                device,
-                               pad)
+                               pad,
+                               differentiable=differentiable)
         for frames in generator:
 
             # Infer independent probabilities for each pitch bin
@@ -129,7 +135,8 @@ def predict(audio,
                                  fmax,
                                  decoder,
                                  return_harmonicity,
-                                 return_periodicity)
+                                 return_periodicity,
+                                 differentiable=differentiable)
 
             # Place on same device as audio to allow very long inputs
             if isinstance(result, tuple):
@@ -139,6 +146,12 @@ def predict(audio,
                  result = result.to(audio.device)
 
             results.append(result)
+
+    # Handle gradient
+    if differentiable: process()
+    else:
+        with torch.no_grad():
+            process()
 
     # Split pitch and periodicity
     if return_periodicity:
@@ -569,7 +582,8 @@ def postprocess(probabilities,
                 fmax=MAX_FMAX,
                 decoder=torchcrepe.decode.viterbi,
                 return_harmonicity=False,
-                return_periodicity=False):
+                return_periodicity=False,
+                differentiable=False):
     """Convert model output to F0 and periodicity
 
     Arguments
@@ -579,19 +593,23 @@ def postprocess(probabilities,
             The minimum allowable frequency in Hz
         fmax (float)
             The maximum allowable frequency in Hz
-        viterbi (bool)
-            Whether to use viterbi decoding
+        decoder (function)
+            The decoder to use. For differentiable mode, use soft_argmax.
         return_harmonicity (bool) [DEPRECATED]
             Whether to also return the network confidence
         return_periodicity (bool)
             Whether to also return the network confidence
+        differentiable (bool)
+            If True, maintains gradients (no detach). Requires differentiable decoder.
 
     Returns
         pitch (torch.tensor [shape=(1, 1 + int(time // hop_length))])
         periodicity (torch.tensor [shape=(1, 1 + int(time // hop_length))])
     """
     # Sampling is non-differentiable, so remove from graph
-    probabilities = probabilities.detach()
+    # But only if we're not in differentiable mode
+    if not differentiable:
+        probabilities = probabilities.detach()
 
     # Convert frequency range to pitch bin range
     minidx = torchcrepe.convert.frequency_to_bins(torch.tensor(fmin))
@@ -599,8 +617,15 @@ def postprocess(probabilities,
                                                   torch.ceil)
 
     # Remove frequencies outside of allowable range
-    probabilities[:, :minidx] = -float('inf')
-    probabilities[:, maxidx:] = -float('inf')
+    # Clone to avoid in-place modification which breaks gradients
+    if differentiable:
+        mask = torch.ones_like(probabilities)
+        mask[:, :minidx] = 0
+        mask[:, maxidx:] = 0
+        probabilities = probabilities + (1 - mask) * -1e9
+    else:
+        probabilities[:, :minidx] = -float('inf')
+        probabilities[:, maxidx:] = -float('inf')
 
     # Perform argmax or viterbi sampling
     bins, pitch = decoder(probabilities)
@@ -628,7 +653,8 @@ def preprocess(audio,
                hop_length=None,
                batch_size=None,
                device='cpu',
-               pad=True):
+               pad=True,
+               differentiable=False):
     """Convert audio to model input
 
     Arguments
@@ -644,6 +670,8 @@ def preprocess(audio,
             The device to run inference on
         pad (bool)
             Whether to zero-pad the audio
+        differentiable (bool)
+            Whether to use differentiable resampling
 
     Returns
         frames (torch.tensor [shape=(1 + int(time // hop_length), 1024)])
@@ -653,7 +681,7 @@ def preprocess(audio,
 
     # Resample
     if sample_rate != SAMPLE_RATE:
-        audio = resample(audio, sample_rate)
+        audio = resample(audio, sample_rate, differentiable=differentiable)
         hop_length = int(hop_length * SAMPLE_RATE / sample_rate)
 
     # Get total number of frames
@@ -690,14 +718,14 @@ def preprocess(audio,
         # Place on device
         frames = frames.to(device)
 
-        # Mean-center
-        frames -= frames.mean(dim=1, keepdim=True)
+        # Mean-center (avoid in-place for gradient compatibility)
+        frames = frames - frames.mean(dim=1, keepdim=True)
 
-        # Scale
+        # Scale (avoid in-place for gradient compatibility)
         # Note: during silent frames, this produces very large values. But
         # this seems to be what the network expects.
-        frames /= torch.max(torch.tensor(1e-10, device=frames.device),
-                            frames.std(dim=1, keepdim=True))
+        frames = frames / torch.max(torch.tensor(1e-10, device=frames.device),
+                                     frames.std(dim=1, keepdim=True))
 
         yield frames
 
@@ -722,17 +750,47 @@ def periodicity(probabilities, bins):
     return periodicity.reshape(probabilities.size(0), probabilities.size(2))
 
 
-def resample(audio, sample_rate):
-    """Resample audio"""
-    # Store device for later placement
-    device = audio.device
+def resample(audio, sample_rate, differentiable=False):
+    """Resample audio
 
-    # Convert to numpy
-    audio = audio.detach().cpu().numpy().squeeze(0)
+    Arguments:
+        audio (torch.tensor)
+            Audio tensor to resample
+        sample_rate (int)
+            Current sample rate
+        differentiable (bool)
+            If True, use torchaudio for differentiable resampling.
+            If False, use resampy for exact Crepe compatibility (non-differentiable).
 
-    # Resample
-    # We have to use resampy if we want numbers to match Crepe
-    audio = resampy.resample(audio, sample_rate, SAMPLE_RATE)
+    Returns:
+        torch.tensor
+            Resampled audio
+    """
+    if differentiable:
+        # Use torchaudio for differentiable resampling
+        try:
+            import torchaudio
+        except ImportError:
+            raise ImportError(
+                "torchaudio is required for differentiable resampling. "
+                "Install with: pip install torchaudio"
+            )
 
-    # Convert to pytorch
-    return torch.tensor(audio, device=device).unsqueeze(0)
+        return torchaudio.functional.resample(
+            audio,
+            orig_freq=sample_rate,
+            new_freq=SAMPLE_RATE
+        )
+    else:
+        # Store device for later placement
+        device = audio.device
+
+        # Convert to numpy
+        audio = audio.detach().cpu().numpy().squeeze(0)
+
+        # Resample
+        # We have to use resampy if we want numbers to match Crepe
+        audio = resampy.resample(audio, sample_rate, SAMPLE_RATE)
+
+        # Convert to pytorch
+        return torch.tensor(audio, device=device).unsqueeze(0)
