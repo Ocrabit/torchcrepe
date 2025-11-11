@@ -78,3 +78,48 @@ def viterbi(logits):
 
     # Convert to frequency in Hz
     return bins, torchcrepe.convert.bins_to_frequency(bins)
+
+
+def soft_argmax(logits, temperature=0.1):
+    """
+    Differentiable decoder using soft argmax (fully gradient-friendly).
+
+    Computes a weighted average of pitch bins using softmax, maintaining
+    gradients throughout the entire pipeline.
+
+    Arguments:
+        logits (torch.tensor [shape=(batch, 360, time)])
+            The logits for each pitch bin from the network (after sigmoid in model)
+        temperature (float)
+            Temperature for softmax. Lower values make the distribution
+            sharper (closer to hard argmax). Default: 0.1
+            Note: Model outputs are after sigmoid, so they're in [0,1].
+            We need a low temperature to get sharp peaks.
+
+    Returns:
+        bins (torch.tensor [shape=(batch, time)])
+            Soft (fractional) bin indices (differentiable)
+        frequency (torch.tensor [shape=(batch, time)])
+            Predicted frequency in Hz (differentiable)
+    """
+    # Create bin indices: [0, 1, 2, ..., 359]
+    # Reusing existing constant torchcrepe.PITCH_BINS
+    bin_indices = torch.arange(
+        torchcrepe.PITCH_BINS,
+        dtype=logits.dtype,
+        device=logits.device
+    )[None, :, None]  # shape: (1, 360, 1)
+
+    # Note: The model outputs are actually probabilities (after sigmoid)
+    # not logits. So we need to work with them carefully.
+    # Apply temperature scaling to sharpen the distribution
+    weights = torch.nn.functional.softmax(logits / temperature, dim=1)
+
+    # Compute weighted average (reusing pattern from weighted_argmax line 49)
+    # This is differentiable: d/dx(sum(w_i * x_i)) where w_i = softmax(logits)
+    soft_bins = (weights * bin_indices).sum(dim=1)  # shape: (batch, time)
+
+    # Convert to frequency using differentiable conversion
+    frequency = torchcrepe.convert.bins_to_frequency_diff(soft_bins)
+
+    return soft_bins, frequency
